@@ -26,3 +26,14 @@ Ubicado en el directorio `voip/`, el servicio `udm-voip` se encarga de:
 
 ---
 *Nota: Ambos servicios incluyen sus instaladores rápidos (`sh install-iptv.sh` y `sh install-voip.sh`) y sus propias herramientas CLI de diagnóstico (`udm-miptv diagnose` y `udm-voip diagnose`).*
+
+# Contributors
+<a href="https://github.com/ghosthvj/unifi_triple_vlan/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ghosthvj/unifi_triple_vlan" />
+</a>
+
+[contrib.rocks](https://contrib.rocks).
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=ghosthvj/unifi_triple_vlan&type=Date)](https://www.star-history.com/#ghosthvj/unifi_triple_vlan&Date)
