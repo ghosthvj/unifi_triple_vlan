@@ -1,0 +1,14 @@
+[Unit]
+Description=Servicio VoIP para UniFi OS (Movistar VLAN 3)
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/udm-voip.conf
+ExecStart=/usr/lib/udm-voip/udm-voipd start
+ExecStop=/usr/lib/udm-voip/udm-voipd stop
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

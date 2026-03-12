@@ -1,0 +1,234 @@
+#!/bin/sh
+# Daemon para el servicio IPTV en UniFi OS
+# Gestiona la interfaz VLAN de IPTV estática, NAT, enrutamiento y el Proxy IGMP
+#
+# Uso: udm-miptvd start|stop
+
+set -u
+
+# Valores por defecto
+IPTV_WAN_VLAN_INTERFACE="${IPTV_WAN_VLAN_INTERFACE:-iptv}"
+IPTV_IGMPPROXY_PROGRAM="${IPTV_IGMPPROXY_PROGRAM:-improxy}"
+IPTV_IGMPPROXY_DISABLE_QUICKLEAVE="${IPTV_IGMPPROXY_DISABLE_QUICKLEAVE:-true}"
+IPTV_IGMPPROXY_IGMP_VERSION="${IPTV_IGMPPROXY_IGMP_VERSION:-2}"
+
+# ============================================================
+# Funciones de red
+# ============================================================
+
+# Configurar la interfaz VLAN de IPTV y enrutamiento
+_network_setup() {
+    local target="$IPTV_WAN_INTERFACE"
+
+    if [ -z "$IPTV_WAN_VLAN" ] || [ "$IPTV_WAN_VLAN" -eq 0 ]; then
+        echo "error: IPTV_WAN_VLAN debe ser mayor que 0"
+        exit 1
+    fi
+
+    target="$IPTV_WAN_VLAN_INTERFACE"
+
+    # Verificar que la interfaz WAN física existe
+    if ! ip link show "$IPTV_WAN_INTERFACE" >/dev/null 2>&1; then
+        echo "error: La interfaz $IPTV_WAN_INTERFACE no existe"
+        exit 1
+    fi
+
+    # Eliminar interfaz VLAN existente si la hay
+    if [ -e /sys/class/net/"$IPTV_WAN_VLAN_INTERFACE" ]; then
+        echo "La interfaz $IPTV_WAN_VLAN_INTERFACE ya existe, eliminando..."
+        ip link delete dev "$IPTV_WAN_VLAN_INTERFACE"
+    fi
+
+    echo "Creando interfaz VLAN $IPTV_WAN_VLAN_INTERFACE (VLAN $IPTV_WAN_VLAN) sobre $IPTV_WAN_INTERFACE"
+    ip link add link "$IPTV_WAN_INTERFACE" name "$IPTV_WAN_VLAN_INTERFACE" type vlan id "$IPTV_WAN_VLAN"
+
+    # Asignar IP estática y levantar
+    echo "Asignando IP estática $IPTV_WAN_STATIC_IP a $IPTV_WAN_VLAN_INTERFACE"
+    ip -4 addr add "$IPTV_WAN_STATIC_IP" dev "$target"
+    ip link set dev "$target" up
+
+    # Configurar NAT (MASQUERADE) para el tráfico IPTV saliente
+    echo "Configurando reglas NAT para IPTV..."
+    for range in $IPTV_WAN_RANGES; do
+        if ! iptables -C POSTROUTING -t nat -d "$range" -j MASQUERADE -o "$target" >/dev/null 2>&1; then
+            iptables -A POSTROUTING -t nat -d "$range" -j MASQUERADE -o "$target"
+        fi
+    done
+
+    # Permitir forwarding desde las interfaces LAN hacia la interfaz IPTV
+    for lan_if in $IPTV_LAN_INTERFACES; do
+        if ! iptables -C FORWARD -i "$lan_if" -o "$target" -j ACCEPT >/dev/null 2>&1; then
+            iptables -A FORWARD -i "$lan_if" -o "$target" -j ACCEPT
+        fi
+        if ! iptables -C FORWARD -i "$target" -o "$lan_if" -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1; then
+            iptables -A FORWARD -i "$target" -o "$lan_if" -m state --state RELATED,ESTABLISHED -j ACCEPT
+        fi
+    done
+
+    # Tráfico Multicast (IGMP)
+    iptables -A FORWARD -d 224.0.0.0/4 -j ACCEPT 2>/dev/null || true
+}
+
+# Configurar rutas estáticas hacia el gateway IPTV
+_routes_setup() {
+    local target="$IPTV_WAN_VLAN_INTERFACE"
+    local gateway="$IPTV_WAN_GATEWAY"
+
+    echo "Configurando rutas para IPTV via gateway $gateway..."
+
+    # Añadir rutas para los rangos IPTV
+    for range in $IPTV_WAN_RANGES; do
+        ip route del "$range" dev "$target" 2>/dev/null || true
+
+        ip route add "$range" via "$gateway" dev "$target" 2>/dev/null && \
+            echo "  Ruta añadida: $range" || \
+            echo "  Error al añadir ruta: $range"
+    done
+
+    # Añadir ruta explícita al Gateway si es necesario por si está en otra subred
+    ip route add "$gateway" dev "$target" 2>/dev/null || true
+
+    echo "Rutas IPTV configuradas"
+}
+
+# Eliminar toda la configuración de red
+_network_teardown() {
+    local target="$IPTV_WAN_VLAN_INTERFACE"
+
+    echo "Eliminando configuración IPTV..."
+
+    # Eliminar reglas NAT y FORWARD
+    for range in $IPTV_WAN_RANGES; do
+        iptables -D POSTROUTING -t nat -d "$range" -j MASQUERADE -o "$target" >/dev/null 2>&1 || true
+    done
+
+    for lan_if in $IPTV_LAN_INTERFACES; do
+        iptables -D FORWARD -i "$lan_if" -o "$target" -j ACCEPT >/dev/null 2>&1 || true
+        iptables -D FORWARD -i "$target" -o "$lan_if" -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 || true
+    done
+    
+    iptables -D FORWARD -d 224.0.0.0/4 -j ACCEPT 2>/dev/null || true
+
+    # Eliminar la interfaz VLAN
+    if [ -e /sys/class/net/"$target" ]; then
+        ip link delete dev "$target" 2>/dev/null || true
+    fi
+
+    echo "Configuración IPTV eliminada"
+}
+
+# ============================================================
+# Proxy IGMP (Multicast)
+# ============================================================
+
+_igmpproxy_build_config_improxy() {
+    echo "# improxy configuration para udm-miptv"
+    
+    if [ "$IPTV_IGMPPROXY_IGMP_VERSION" = "3" ]; then
+        echo "igmp enable version 3"
+    else
+        echo "igmp enable version 2"
+    fi
+
+    echo "mld disable"
+
+    if [ "$IPTV_IGMPPROXY_DISABLE_QUICKLEAVE" = "false" ]; then
+        echo "quickleave enable"
+    else
+        echo "quickleave disable"
+    fi
+
+    echo "upstream $IPTV_WAN_VLAN_INTERFACE"
+
+    # Configure downstream interfaces
+    for lan_if in $IPTV_LAN_INTERFACES; do
+        echo "downstream $lan_if"
+    done
+}
+
+_igmpproxy_build_config_igmpproxy() {
+    echo "# igmpproxy configuration para udm-miptv"
+    if [ "$IPTV_IGMPPROXY_DISABLE_QUICKLEAVE" = "false" ]; then
+        echo "quickleave"
+    fi
+
+    echo "phyint $IPTV_WAN_VLAN_INTERFACE upstream ratelimit 0 threshold 1"
+    for range in $IPTV_WAN_RANGES; do
+        echo "  altnet $range"
+    done
+
+    for lan_if in $IPTV_LAN_INTERFACES; do
+        echo "phyint $lan_if downstream ratelimit 0 threshold 1"
+    done
+}
+
+_igmpproxy_setup() {
+    echo "Configurando Proxy IGMP ($IPTV_IGMPPROXY_PROGRAM)..."
+
+    if [ "$IPTV_IGMPPROXY_PROGRAM" = "improxy" ]; then
+        _igmpproxy_build_config_improxy > /var/run/igmpproxy.miptv.conf
+    else
+        _igmpproxy_build_config_igmpproxy > /var/run/igmpproxy.miptv.conf
+    fi
+}
+
+_igmpproxy_start() {
+    echo "Iniciando Proxy IGMP ($IPTV_IGMPPROXY_PROGRAM)"
+    
+    args=""
+    if [ "${IPTV_IGMPPROXY_DEBUG:-false}" = "true" ]; then
+        if [ "$IPTV_IGMPPROXY_PROGRAM" = "improxy" ]; then
+            args="-d 5"
+        else
+            args="-d -v"
+        fi
+    fi
+
+    if [ "$IPTV_IGMPPROXY_PROGRAM" = "improxy" ]; then
+        if ! command -v improxy > /dev/null 2>&1; then
+            echo "error: binario improxy no encontrado en el sistema."
+            exit 1
+        fi
+        exec improxy $args -c /var/run/igmpproxy.miptv.conf
+    else
+        if ! command -v igmpproxy > /dev/null 2>&1; then
+            echo "error: binario igmpproxy no encontrado en el sistema."
+            exit 1
+        fi
+        exec igmpproxy -n $args /var/run/igmpproxy.miptv.conf
+    fi
+}
+
+_igmpproxy_teardown() {
+    rm -f /var/run/igmpproxy.miptv.conf
+}
+
+# ============================================================
+# Punto de entrada
+# ============================================================
+
+if [ $# -eq 0 ]; then
+    echo "Uso: $0 start|stop"
+    exit 1
+fi
+
+case $1 in
+    start)
+        shift
+        echo "=== Iniciando servicio IPTV estático ==="
+        _network_setup
+        _routes_setup
+        _igmpproxy_setup
+        echo "=== Interfaz y rutas listas, ejecutando Proxy IGMP en primer plano ==="
+        _igmpproxy_start
+        ;;
+    stop)
+        shift
+        _network_teardown
+        _igmpproxy_teardown
+        ;;
+    *)
+        echo "Uso: $0 start|stop"
+        exit 1
+        ;;
+esac

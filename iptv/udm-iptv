@@ -1,0 +1,142 @@
+#!/bin/sh
+# Herramienta CLI para gestionar el servicio estático IPTV en UniFi OS
+#
+# Uso: udm-miptv [comando]
+
+set -eu
+
+CONFIGFILE="/etc/udm-miptv.conf"
+
+udm_iptv_restart() {
+    systemctl restart udm-miptv
+}
+
+udm_iptv_status() {
+    echo "=== Estado del servicio udm-miptv ==="
+    systemctl status udm-miptv --no-pager || true
+}
+
+udm_iptv_diagnose() {
+    if ! [ -e "$CONFIGFILE" ]; then
+        echo "error: No se encuentra $CONFIGFILE en el sistema."
+        echo "Ejecuta el instalador: sh install-iptv.sh"
+        exit 1
+    fi
+
+    . "$CONFIGFILE"
+    local target="$IPTV_WAN_VLAN_INTERFACE"
+
+    echo "==========================================="
+    echo "  Diagnóstico del servicio IPTV Estático"
+    echo "==========================================="
+    echo ""
+    echo "=== Configuración ==="
+    echo "Interfaz WAN:       $IPTV_WAN_INTERFACE"
+    echo "VLAN ID:            $IPTV_WAN_VLAN"
+    echo "Interfaz VLAN:      $IPTV_WAN_VLAN_INTERFACE"
+    echo "IP Estática:        $IPTV_WAN_STATIC_IP"
+    echo "Gateway:            $IPTV_WAN_GATEWAY"
+    echo "Rangos IPTV:        $IPTV_WAN_RANGES"
+    echo "Interfaces LAN:     $IPTV_LAN_INTERFACES"
+    echo "Proxy IGMP:         $IPTV_IGMPPROXY_PROGRAM (Debug: $IPTV_IGMPPROXY_DEBUG)"
+    echo ""
+
+    echo "=== Interfaz VLAN ==="
+    if [ -e /sys/class/net/"$target" ]; then
+        echo "Estado: ACTIVA"
+        ip -4 addr show dev "$target" 2>/dev/null || echo "  Sin dirección IP"
+    else
+        echo "Estado: NO EXISTE"
+    fi
+    echo ""
+
+    echo "=== Rutas hacia Gateway IPTV ==="
+    ip route show dev "$target" 2>/dev/null || echo "  No hay rutas por $target"
+    echo ""
+
+    echo "=== Tabla NAT (POSTROUTING) ==="
+    iptables -t nat -L POSTROUTING -v --line-numbers 2>/dev/null | grep "$target" || echo "  No hay reglas NAT para $target"
+    echo ""
+
+    echo "=== Proxy IGMP ($IPTV_IGMPPROXY_PROGRAM) ==="
+    if pgrep -x "$IPTV_IGMPPROXY_PROGRAM" > /dev/null; then
+        echo "Estado: EJECUTÁNDOSE (PID: $(pgrep -x $IPTV_IGMPPROXY_PROGRAM))"
+    else
+        echo "Estado: DETENIDO / FALLIDO"
+    fi
+    if ! command -v "$IPTV_IGMPPROXY_PROGRAM" > /dev/null 2>&1; then
+        echo "ALERTA: El binario $IPTV_IGMPPROXY_PROGRAM no está instalado en el sistema."
+        echo "        Necesitas 'improxy' o 'igmpproxy' para el video Multicast."
+    fi
+    echo ""
+
+    echo "=== Conectividad Gateway ==="
+    if [ -e /sys/class/net/"$target" ]; then
+        echo "Haciendo PING al Gateway $IPTV_WAN_GATEWAY..."
+        if ping -I "$target" -c 1 -W 2 "$IPTV_WAN_GATEWAY" > /dev/null 2>&1; then
+            echo "  PING EXITOSO: El Gateway responde."
+        else
+            echo "  PING FALLIDO: El Gateway no responde (quizás bloquee ICMP o la ruta es incorrecta)."
+        fi
+    else
+        echo "  No se puede probar: la interfaz no existe"
+    fi
+    echo ""
+
+    echo "=== Logs del servicio ==="
+    journalctl -u udm-miptv --no-pager -n 20 2>/dev/null || echo "  No se pueden obtener logs"
+}
+
+udm_iptv_uninstall() {
+    echo "Desinstalando servicio IPTV estático..."
+    systemctl stop udm-miptv 2>/dev/null || true
+    systemctl disable udm-miptv 2>/dev/null || true
+    rm -f /etc/systemd/system/udm-miptv.service
+    rm -f /usr/bin/udm-miptv
+    rm -rf /usr/lib/udm-miptv
+    systemctl daemon-reload
+    echo "Servicio IPTV desinstalado."
+    echo "El fichero /etc/udm-miptv.conf NO se ha eliminado."
+}
+
+udm_iptv_usage() {
+    cat << EOF
+Uso: $0 [COMANDO]
+Herramienta de gestión del servicio IPTV estático.
+
+Comandos:
+  status      Mostrar el estado del servicio
+  restart     Reiniciar el servicio IPTV
+  diagnose    Diagnóstico completo y estado del Proxy IGMP
+  uninstall   Desinstalar el servicio
+  help        Mostrar esta ayuda
+EOF
+}
+
+if [ $# -eq 0 ]; then
+    udm_iptv_usage
+    exit 1
+fi
+
+case $1 in
+    -h|--help|help)
+        udm_iptv_usage
+        exit 0
+        ;;
+    status)
+        udm_iptv_status
+        ;;
+    restart)
+        udm_iptv_restart
+        ;;
+    diag|diagnose)
+        udm_iptv_diagnose
+        ;;
+    uninstall)
+        udm_iptv_uninstall
+        ;;
+    *)
+        udm_iptv_usage
+        exit 1
+        ;;
+esac

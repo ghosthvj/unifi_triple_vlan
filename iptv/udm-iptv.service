@@ -1,0 +1,14 @@
+[Unit]
+Description=Servicio IPTV estático para UniFi OS (Movistar VLAN 2)
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/udm-miptv.conf
+ExecStart=/usr/lib/udm-miptv/udm-iptvd start
+ExecStop=/usr/lib/udm-miptv/udm-iptvd stop
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

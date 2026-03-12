@@ -1,0 +1,182 @@
+#!/bin/sh
+# Herramienta CLI para gestionar el servicio VoIP en UniFi OS
+#
+# Uso: udm-voip [comando]
+
+set -eu
+
+CONFIGFILE="/etc/udm-voip.conf"
+
+# Reiniciar el servicio VoIP
+udm_voip_restart() {
+    systemctl restart udm-voip
+}
+
+# Mostrar el estado del servicio
+udm_voip_status() {
+    echo "=== Estado del servicio udm-voip ==="
+    systemctl status udm-voip --no-pager || true
+}
+
+# Diagnóstico completo
+udm_voip_diagnose() {
+    if ! [ -e "$CONFIGFILE" ]; then
+        echo "error: No se encuentra $CONFIGFILE"
+        echo "Ejecuta el instalador: sh install-voip.sh"
+        exit 1
+    fi
+
+    # Cargar configuración
+    . "$CONFIGFILE"
+
+    local target="$VOIP_WAN_VLAN_INTERFACE"
+
+    echo "==========================================="
+    echo "  Diagnóstico del servicio VoIP (udm-voip)"
+    echo "==========================================="
+    echo ""
+    echo "=== Configuración ==="
+    echo "Interfaz WAN:       $VOIP_WAN_INTERFACE"
+    echo "VLAN ID:            $VOIP_WAN_VLAN"
+    echo "Interfaz VLAN:      $VOIP_WAN_VLAN_INTERFACE"
+    echo "DHCP:               ${VOIP_WAN_DHCP:-true}"
+    echo "Rangos VoIP:        $VOIP_WAN_RANGES"
+    echo "Interfaces LAN:     $VOIP_LAN_INTERFACES"
+    echo "Servidor SIP:       $VOIP_SIP_SERVER:$VOIP_SIP_PORT"
+    echo "Dominio SIP:        $VOIP_SIP_DOMAIN"
+    echo ""
+
+    echo "=== Interfaz VLAN ==="
+    if [ -e /sys/class/net/"$target" ]; then
+        echo "Estado: ACTIVA"
+        ip -4 addr show dev "$target" 2>/dev/null || echo "  Sin dirección IP"
+    else
+        echo "Estado: NO EXISTE"
+        echo "  La interfaz $target no está creada"
+    fi
+    echo ""
+
+    echo "=== Gateway DHCP ==="
+    if [ -f /var/run/voip.gateway ]; then
+        echo "Gateway: $(cat /var/run/voip.gateway)"
+    else
+        echo "Gateway: NO DISPONIBLE (fichero /var/run/voip.gateway no existe)"
+    fi
+    echo ""
+
+    echo "=== Rutas ==="
+    ip route show dev "$target" 2>/dev/null || echo "  No hay rutas por $target"
+    echo ""
+
+    echo "=== Tabla NAT (POSTROUTING) ==="
+    iptables -t nat -L POSTROUTING -v --line-numbers 2>/dev/null | grep "$target" || echo "  No hay reglas NAT para $target"
+    echo ""
+
+    echo "=== Reglas FORWARD ==="
+    iptables -L FORWARD -v --line-numbers 2>/dev/null | grep "$target" || echo "  No hay reglas FORWARD para $target"
+    echo ""
+
+    echo "=== Módulo SIP ==="
+    if lsmod | grep -q nf_nat_sip; then
+        echo "nf_nat_sip: CARGADO"
+    else
+        echo "nf_nat_sip: NO CARGADO"
+    fi
+    if lsmod | grep -q nf_conntrack_sip; then
+        echo "nf_conntrack_sip: CARGADO"
+        if [ -e /sys/module/nf_conntrack_sip/parameters/ports ]; then
+            echo "  Puertos monitorizados: $(cat /sys/module/nf_conntrack_sip/parameters/ports)"
+        fi
+    else
+        echo "nf_conntrack_sip: NO CARGADO"
+    fi
+    if ! lsmod | grep -q sip; then
+        echo "  Buscando módulos SIP en el kernel..."
+        find /lib/modules/"$(uname -r)" -name '*sip*' 2>/dev/null || echo "  No se encontró ningún módulo SIP"
+    fi
+    echo ""
+
+    echo "=== Conectividad SIP ==="
+    if [ -e /sys/class/net/"$target" ]; then
+        echo "Probando conexión a $VOIP_SIP_SERVER:$VOIP_SIP_PORT..."
+        if command -v nc > /dev/null 2>&1; then
+            if nc -zv -w3 "$VOIP_SIP_SERVER" "$VOIP_SIP_PORT" 2>&1; then
+                echo "  CONEXIÓN EXITOSA"
+            else
+                echo "  CONEXIÓN FALLIDA"
+            fi
+        elif command -v busybox > /dev/null 2>&1; then
+            if busybox nc -zv -w3 "$VOIP_SIP_SERVER" "$VOIP_SIP_PORT" 2>&1; then
+                echo "  CONEXIÓN EXITOSA"
+            else
+                echo "  CONEXIÓN FALLIDA"
+            fi
+        else
+            echo "  nc no disponible, no se puede probar la conectividad"
+        fi
+    else
+        echo "  No se puede probar: la interfaz $target no existe"
+    fi
+    echo ""
+
+    echo "=== Logs del servicio ==="
+    journalctl -u udm-voip --no-pager -n 20 2>/dev/null || echo "  No se pueden obtener los logs"
+}
+
+# Desinstalar el servicio
+udm_voip_uninstall() {
+    echo "Desinstalando servicio VoIP..."
+    systemctl stop udm-voip 2>/dev/null || true
+    systemctl disable udm-voip 2>/dev/null || true
+    rm -f /etc/systemd/system/udm-voip.service
+    rm -f /usr/bin/udm-voip
+    rm -rf /usr/lib/udm-voip
+    systemctl daemon-reload
+    echo "Servicio VoIP desinstalado."
+    echo "El fichero de configuración /etc/udm-voip.conf NO se ha eliminado."
+    echo "Para eliminarlo manualmente: rm /etc/udm-voip.conf"
+}
+
+# Mostrar la ayuda
+udm_voip_usage() {
+    cat << EOF
+Uso: $0 [COMANDO]
+Herramienta de gestión del servicio VoIP para UniFi OS (Movistar).
+
+Comandos:
+  status      Mostrar el estado del servicio
+  restart     Reiniciar el servicio VoIP
+  diagnose    Diagnóstico completo de la configuración
+  uninstall   Desinstalar el servicio VoIP
+  help        Mostrar esta ayuda
+EOF
+}
+
+# Punto de entrada
+if [ $# -eq 0 ]; then
+    udm_voip_usage
+    exit 1
+fi
+
+case $1 in
+    -h|--help|help)
+        udm_voip_usage
+        exit 0
+        ;;
+    status)
+        udm_voip_status
+        ;;
+    restart)
+        udm_voip_restart
+        ;;
+    diag|diagnose)
+        udm_voip_diagnose
+        ;;
+    uninstall)
+        udm_voip_uninstall
+        ;;
+    *)
+        udm_voip_usage
+        exit 1
+        ;;
+esac

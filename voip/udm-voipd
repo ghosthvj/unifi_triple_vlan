@@ -1,0 +1,261 @@
+#!/bin/sh
+# Daemon para el servicio VoIP en UniFi OS
+# Gestiona la interfaz VLAN de VoIP, DHCP, NAT y enrutamiento SIP
+#
+# Uso: udm-voipd start|stop
+
+set -u
+
+# Directorio del script (para encontrar el hook de udhcpc)
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+
+# Valores por defecto
+VOIP_WAN_VLAN_INTERFACE="${VOIP_WAN_VLAN_INTERFACE:-voip}"
+VOIP_WAN_DHCP_OPTIONS="${VOIP_WAN_DHCP_OPTIONS:-"-O staticroutes"}"
+
+# Usar busybox si udhcpc no está instalado directamente
+if ! command -v udhcpc > /dev/null 2>&1; then
+    alias udhcpc="busybox udhcpc"
+fi
+
+# ============================================================
+# Funciones de red
+# ============================================================
+
+# Configurar la interfaz VLAN de VoIP y obtener IP
+_network_setup() {
+    local target="$VOIP_WAN_INTERFACE"
+
+    if [ -z "$VOIP_WAN_VLAN" ] || [ "$VOIP_WAN_VLAN" -eq 0 ]; then
+        echo "error: VOIP_WAN_VLAN debe ser mayor que 0"
+        exit 1
+    fi
+
+    target="$VOIP_WAN_VLAN_INTERFACE"
+
+    # Verificar que la interfaz WAN física existe
+    if ! ip link show "$VOIP_WAN_INTERFACE" >/dev/null 2>&1; then
+        echo "error: La interfaz $VOIP_WAN_INTERFACE no existe"
+        exit 1
+    fi
+
+    # Eliminar interfaz VLAN existente si la hay
+    if [ -e /sys/class/net/"$VOIP_WAN_VLAN_INTERFACE" ]; then
+        echo "La interfaz $VOIP_WAN_VLAN_INTERFACE ya existe, eliminando..."
+        ip link delete dev "$VOIP_WAN_VLAN_INTERFACE"
+    fi
+
+    echo "Creando interfaz VLAN $VOIP_WAN_VLAN_INTERFACE (VLAN $VOIP_WAN_VLAN) sobre $VOIP_WAN_INTERFACE"
+    ip link add link "$VOIP_WAN_INTERFACE" name "$VOIP_WAN_VLAN_INTERFACE" type vlan id "$VOIP_WAN_VLAN"
+
+    # Levantar la interfaz
+    ip link set dev "$VOIP_WAN_VLAN_INTERFACE" up
+
+    # Obtener IP por DHCP o asignar IP estática
+    if [ "${VOIP_WAN_DHCP:-true}" != "false" ]; then
+        echo "Obteniendo dirección IP por DHCP para $VOIP_WAN_VLAN_INTERFACE..."
+        udhcpc -b -R -p /var/run/udhcpc."$VOIP_WAN_VLAN_INTERFACE".pid \
+            -s "$SCRIPT_DIR/udhcpc-voip.hook" \
+            -i "$VOIP_WAN_VLAN_INTERFACE" \
+            $VOIP_WAN_DHCP_OPTIONS
+
+        # SEGURIDAD: Eliminar cualquier ruta por defecto que se haya creado
+        # a través de la interfaz VoIP. La ruta por defecto SIEMPRE debe ir
+        # por la interfaz de Internet, nunca por la VLAN VoIP.
+        while ip -4 route del default dev "$target" 2>/dev/null; do
+            echo "Eliminada ruta por defecto no deseada por $target"
+        done
+    fi
+
+    # Asignar IP estática si no es DHCP
+    if echo "$VOIP_WAN_DHCP" | grep -iq "false"; then
+        if [ -n "${VOIP_WAN_STATIC_IP:-}" ]; then
+            echo "Asignando IP estática $VOIP_WAN_STATIC_IP a $VOIP_WAN_VLAN_INTERFACE"
+            ip -4 addr change "$VOIP_WAN_STATIC_IP" dev "$target"
+        fi
+    fi
+
+    # Configurar NAT (MASQUERADE) para TODO el tráfico saliente por la VLAN VoIP
+    echo "Configurando reglas NAT para VoIP..."
+    if ! iptables -C POSTROUTING -t nat -j MASQUERADE -o "$target" >/dev/null 2>&1; then
+        iptables -A POSTROUTING -t nat -j MASQUERADE -o "$target"
+    fi
+
+    # Permitir forwarding desde las interfaces LAN hacia la interfaz VoIP
+    for lan_if in $VOIP_LAN_INTERFACES; do
+        if ! iptables -C FORWARD -i "$lan_if" -o "$target" -j ACCEPT >/dev/null 2>&1; then
+            iptables -A FORWARD -i "$lan_if" -o "$target" -j ACCEPT
+        fi
+        if ! iptables -C FORWARD -i "$target" -o "$lan_if" -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1; then
+            iptables -A FORWARD -i "$target" -o "$lan_if" -m state --state RELATED,ESTABLISHED -j ACCEPT
+        fi
+    done
+}
+
+# Cargar los módulos del kernel para SIP NAT traversal
+_sip_module_setup() {
+    local sip_loaded="false"
+    local sip_port="${VOIP_SIP_PORT:-5060}"
+    local modprobe_args=""
+
+    # Si el puerto SIP no es el estándar, pasar como parámetro al módulo
+    if [ "$sip_port" != "5060" ]; then
+        modprobe_args="ports=$sip_port"
+    fi
+
+    # Descargar módulos SIP previos si estaban cargados (para recargar con nuevo puerto)
+    if lsmod | grep -q nf_nat_sip; then
+        rmmod nf_nat_sip 2>/dev/null || true
+    fi
+    if lsmod | grep -q nf_conntrack_sip; then
+        rmmod nf_conntrack_sip 2>/dev/null || true
+    fi
+
+    # Cargar nf_conntrack_sip con el puerto configurado
+    echo "Cargando módulos SIP (puerto $sip_port)..."
+    if modprobe nf_conntrack_sip $modprobe_args 2>/dev/null; then
+        echo "Módulo nf_conntrack_sip cargado correctamente"
+        sip_loaded="true"
+
+        # Cargar nf_nat_sip encima
+        if modprobe nf_nat_sip 2>/dev/null; then
+            echo "Módulo nf_nat_sip cargado correctamente"
+        fi
+    else
+        # Intentar sin parámetros como fallback
+        echo "Reintentando sin parámetros de puerto..."
+        if modprobe nf_nat_sip 2>/dev/null; then
+            echo "Módulo nf_nat_sip cargado (puerto por defecto 5060)"
+            sip_loaded="true"
+        elif modprobe nf_conntrack_sip 2>/dev/null; then
+            echo "Módulo nf_conntrack_sip cargado (puerto por defecto 5060)"
+            sip_loaded="true"
+        fi
+    fi
+
+    if [ "$sip_loaded" = "false" ]; then
+        echo "AVISO: No se pudo cargar ningún módulo SIP del kernel"
+        echo "  El NAT de SIP podría no funcionar correctamente."
+        echo "  El audio de las llamadas podría no establecerse."
+        echo "  Prueba: find /lib/modules/\$(uname -r) -name '*sip*'"
+    fi
+}
+
+# Configurar rutas hacia los rangos VoIP usando el gateway del DHCP
+_routes_setup() {
+    local target="$VOIP_WAN_VLAN_INTERFACE"
+    local gateway=""
+
+    echo "Configurando rutas para VoIP..."
+
+    # Esperar hasta 10 segundos a que el DHCP proporcione un gateway
+    local tries=0
+    while [ $tries -lt 10 ]; do
+        if [ -f /var/run/voip.gateway ]; then
+            gateway=$(cat /var/run/voip.gateway)
+            break
+        fi
+        sleep 1
+        tries=$((tries + 1))
+    done
+
+    if [ -z "$gateway" ]; then
+        echo "AVISO: No se obtuvo gateway del DHCP"
+        echo "  Las rutas VoIP se crearán sin gateway (solo funciona para redes directas)"
+    else
+        echo "Gateway VoIP: $gateway"
+    fi
+
+    # Añadir rutas para los rangos VoIP
+    for range in $VOIP_WAN_RANGES; do
+        # Eliminar ruta antigua si existe
+        ip route del "$range" dev "$target" 2>/dev/null || true
+
+        if [ -n "$gateway" ]; then
+            ip route add "$range" via "$gateway" dev "$target" 2>/dev/null && \
+                echo "  Ruta añadida: $range via $gateway dev $target" || \
+                echo "  Error al añadir ruta: $range via $gateway dev $target"
+        else
+            ip route add "$range" dev "$target" 2>/dev/null || true
+        fi
+    done
+
+    echo "Rutas VoIP configuradas"
+}
+
+# Monitorizar cambios en la interfaz y reaplicar configuración
+_network_watch() {
+    echo "Monitorizando interfaz $VOIP_WAN_INTERFACE para cambios..."
+    ip monitor address dev "$VOIP_WAN_INTERFACE" | while read line; do
+        if echo "$line" | grep -q "Deleted"; then
+            echo "Cambio detectado en $VOIP_WAN_INTERFACE, reaplicando configuración..."
+            _network_setup
+            _routes_setup
+        fi
+    done & # Monitorización en segundo plano
+}
+
+# Eliminar toda la configuración de red
+_network_teardown() {
+    local target="$VOIP_WAN_VLAN_INTERFACE"
+
+    echo "Eliminando configuración VoIP..."
+
+    # Eliminar reglas NAT
+    iptables -D POSTROUTING -t nat -j MASQUERADE -o "$target" >/dev/null 2>&1 || true
+
+    # Eliminar reglas FORWARD
+    for lan_if in $VOIP_LAN_INTERFACES; do
+        iptables -D FORWARD -i "$lan_if" -o "$target" -j ACCEPT >/dev/null 2>&1 || true
+        iptables -D FORWARD -i "$target" -o "$lan_if" -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 || true
+    done
+
+    # Parar el cliente DHCP
+    if [ -f /var/run/udhcpc."$target".pid ]; then
+        kill "$(cat /var/run/udhcpc."$target".pid)" 2>/dev/null || true
+        rm -f /var/run/udhcpc."$target".pid
+    fi
+
+    # Eliminar la interfaz VLAN
+    if [ -e /sys/class/net/"$target" ]; then
+        ip link delete dev "$target" 2>/dev/null || true
+    fi
+
+    # Limpiar ficheros temporales
+    rm -f /var/run/voip.gateway
+
+    echo "Configuración VoIP eliminada"
+}
+
+# ============================================================
+# Punto de entrada
+# ============================================================
+
+if [ $# -eq 0 ]; then
+    echo "Uso: $0 start|stop"
+    exit 1
+fi
+
+case $1 in
+    start)
+        shift
+        echo "=== Iniciando servicio VoIP ==="
+        _network_setup
+        _sip_module_setup
+        _routes_setup
+        _network_watch
+        echo "=== Servicio VoIP activo ==="
+        echo "Servidor SIP: ${VOIP_SIP_SERVER:-no configurado}:${VOIP_SIP_PORT:-5060}"
+        echo "Dominio SIP:  ${VOIP_SIP_DOMAIN:-no configurado}"
+        # Mantener el proceso activo para que systemd lo gestione
+        exec sleep infinity
+        ;;
+    stop)
+        shift
+        _network_teardown
+        ;;
+    *)
+        echo "Uso: $0 start|stop"
+        exit 1
+        ;;
+esac

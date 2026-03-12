@@ -1,0 +1,109 @@
+#!/bin/sh
+# Hook script para udhcpc - servicio VoIP
+# Basado en el hook estándar de Alpine Linux
+# Adaptado para el servicio udm-voip
+
+export broadcast
+export dns
+export domain
+export interface
+export ip
+export mask
+export metric
+export staticroutes
+export router
+export subnet
+
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+# Usar busybox si iproute2 no está instalado
+if ! command -v ip > /dev/null 2>&1; then
+    alias ip="busybox ip"
+fi
+
+deconfig() {
+    ip -4 addr flush dev "$interface"
+}
+
+if_index() {
+    if [ -e /sys/class/net/"$interface"/ifindex ]; then
+        cat /sys/class/net/"$interface"/ifindex
+    else
+        ip -4 link show dev "$interface" | head -n1 | cut -d: -f1
+    fi
+}
+
+calc_metric() {
+    echo $((300 + $(if_index)))
+}
+
+route_add() {
+    local to=$1 gw=$2 num=$3
+    if [ "$subnet" = "255.255.255.255" ]; then
+        ip -4 route add $gw dev $interface
+    fi
+    ip -4 route add $to via $gw dev $interface \
+        metric $(($num + ${IF_METRIC:-$(calc_metric)}))
+}
+
+routes() {
+    # IMPORTANTE: Para VoIP, NUNCA añadimos una ruta por defecto (0.0.0.0/0)
+    # a través de esta interfaz. Solo procesamos rutas estáticas proporcionadas
+    # por DHCP. La ruta por defecto debe ser siempre la de Internet.
+
+    # Si no hay rutas estáticas de DHCP, no hacemos nada
+    [ -z "$staticroutes" ] && return
+
+    local num=0
+    # Procesar solo rutas estáticas de DHCP (formato: dest1/mask gw1 ...)
+    set -- $staticroutes
+    while [ -n "$1" ] && [ -n "$2" ]; do
+        local dest="$1" gw="$2"
+        # Saltar rutas por defecto y gateways nulos
+        if [ "$dest" != "0.0.0.0/0" ] && [ "$gw" != "0.0.0.0" ]; then
+            route_add $dest $gw $num && num=$(($num + 1))
+        fi
+        shift 2
+    done
+}
+
+bound() {
+    ip -4 addr add $ip/$mask ${broadcast:+broadcast $broadcast} dev $interface
+    ip -4 link set dev $interface up
+    routes
+
+    # Guardar el gateway del DHCP para que el daemon pueda usarlo en rutas
+    if [ -n "$router" ]; then
+        echo "$router" | awk '{print $1}' > /var/run/voip.gateway
+    fi
+}
+
+renew() {
+    if ! ip -4 addr show dev $interface | grep $ip/$mask; then
+        ip -4 addr flush dev $interface
+        ip -4 addr add $ip/$mask ${broadcast:+broadcast $broadcast} dev $interface
+    fi
+    routes
+
+    # Actualizar el gateway guardado
+    if [ -n "$router" ]; then
+        echo "$router" | awk '{print $1}' > /var/run/voip.gateway
+    fi
+}
+
+case "$1" in
+deconfig | renew | bound)
+    $1
+    ;;
+leasefail)
+    echo "udhcpc (voip): failed to get a DHCP lease" >&2
+    ;;
+nak)
+    echo "udhcpc (voip): received DHCP NAK" >&2
+    ;;
+*)
+    echo "Error: this script should be called from udhcpc" >&2
+    exit 1
+    ;;
+esac
+exit 0
